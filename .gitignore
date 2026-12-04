@@ -79,7 +79,6 @@ comma*.sh
 
 selfdrive/modeld/thneed/compile
 selfdrive/modeld/models/*.thneed
-selfdrive/modeld/models/*.pkl
 
 *.bz2
 *.zst
@@ -111,6 +110,11 @@ Pipfile
 .ionide
 .vs
 
+# --- BYD 移植工作区忽略规则 (2026-08-16) ---
+*.bak
+*.bak_*
+__pycache__/
+*.pyc
 # Extracted internal policy runtime, reproduced from the verified source archive.
 openpilot/selfdrive/modeld/models/.cheddar-runtime/
 
