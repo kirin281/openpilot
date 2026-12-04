@@ -11,9 +11,11 @@ import pytest
 from openpilot.cereal import car, log
 from openpilot.common.realtime import DT_CTRL
 from openpilot.common.constants import CV
+from openpilot.selfdrive.car.voice_indicator import set_lane_change_blinkers
+from openpilot.selfdrive.selfdrived.vehicle_faults import inhibit_faulted_controls
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.car.interfaces import CarInterfaceBase
-from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature
+from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature, laneless_curvature_smooth_tau
 from openpilot.selfdrive.controls.lib.latcontrol import MIN_LATERAL_CONTROL_SPEED
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, lateral_vehicle_parameters
@@ -33,8 +35,11 @@ def control_fixture():
         'MIN_LATERAL_CONTROL_SPEED': MIN_LATERAL_CONTROL_SPEED, 'LaneChangeState': log.LaneChangeState,
         'LaneChangeDirection': log.LaneChangeDirection, 'ACTUATOR_FIELDS': tuple(car.CarControl.Actuators.schema.fields),
         'clip_curvature': clip_curvature, 'get_lag_adjusted_curvature': get_lag_adjusted_curvature,
+        'laneless_curvature_smooth_tau': laneless_curvature_smooth_tau,
         'resolve_vehicle_model_steer_ratio': resolve_vehicle_model_steer_ratio,
         'lateral_vehicle_parameters': lateral_vehicle_parameters,
+        'set_lane_change_blinkers': set_lane_change_blinkers,
+        'inhibit_faulted_controls': inhibit_faulted_controls,
         'cloudlog': NS(error=lambda msg: pytest.fail(msg))}
   exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), ns)
   cp = car.CarParams.new_message(brand='hyundai', steerRatio=12.81, wheelbase=2.84, mass=1600,
@@ -66,6 +71,17 @@ def control_fixture():
                desired_curvature=0.0, lateral_startup=LateralStartupGate(), lateral_started=False,
                steer_limited_by_safety=False)
   return control, lambda: ns['state_control'](control)
+
+
+@pytest.mark.parametrize('fault', ['pandaCanFault', 'stockSccFault'])
+def test_confirmed_vehicle_fault_blocks_always_lateral_in_full_control_loop(fault):
+  control, step = control_fixture()
+  control.sm['selfdriveState'].enabled = control.sm['selfdriveState'].active = True
+  step()
+  control.sm['onroadEvents'] = [log.OnroadEvent.new_message(name=fault)]
+  cc, _ = step()
+  assert not cc.enabled and not cc.latActive and not cc.longActive
+  assert cc.actuators.torque == 0
 
 
 @pytest.mark.parametrize('enabled', [False, True])
@@ -144,3 +160,13 @@ def test_lane_tuning_reads_only_when_used_and_remains_live(active, lane, points,
     for key in ('LatSmoothSec', 'SteerActuatorDelay'):
       assert reads.count(key) == int(active and lane and points)
     assert 'SteerRatioRate' in reads and 'CustomSR' in reads
+
+
+def test_laneless_low_speed_smooth_tau_damps_straight_wobble_only():
+  assert laneless_curvature_smooth_tau(30.0 / 3.6, 0.001, 0.001) == pytest.approx(0.10)
+  assert laneless_curvature_smooth_tau(25.0, 0.001, 0.001) == pytest.approx(0.10)
+  assert laneless_curvature_smooth_tau(3.0, 0.002, 0.001) == pytest.approx(0.26)
+  mid_tau = laneless_curvature_smooth_tau(20.0 / 3.6, 0.002, 0.002)
+  assert 0.15 < mid_tau < 0.22
+  assert laneless_curvature_smooth_tau(3.0, 0.020, 0.005) == pytest.approx(0.10)
+  assert laneless_curvature_smooth_tau(3.0, 0.002, -0.020) == pytest.approx(0.10)

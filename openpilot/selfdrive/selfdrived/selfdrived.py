@@ -23,6 +23,7 @@ from openpilot.selfdrive.selfdrived.events import Events, ET, EmptyAlert
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.impact_detector import ImpactDetector
+from openpilot.selfdrive.selfdrived.vehicle_faults import VehicleFaultMonitor
 from openpilot.selfdrive.controls.lib.radar_only_warning import RadarOnlyWarning
 from openpilot.selfdrive.carrot.radar_motion.timing import front_radar_distance_delay_s
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
@@ -130,6 +131,7 @@ class SelfdriveD:
     self.enabled = False
     self.active = False
     self.mismatch_counter = 0
+    self.vehicle_fault_monitor = VehicleFaultMonitor()
     self.cruise_mismatch_counter = 0
     self.last_steering_pressed_frame = 0
     self.distance_traveled = 0
@@ -160,6 +162,7 @@ class SelfdriveD:
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
     self.atc_type_last = ""
+    self.atc_lane_change_state_last = None
     self.atc_turn_start = 0
     self.atc_turn_direction = LaneChangeDirection.none
 
@@ -386,6 +389,14 @@ class SelfdriveD:
     elif self.sm['modelV2'].meta.laneChangeState in (LaneChangeState.laneChangeStarting,
                                                     LaneChangeState.laneChangeFinishing):
       self.events.add(EventName.laneChange)
+
+    if self.vehicle_fault_monitor.update_pandas(
+        self.sm['pandaStates'], self.sm.logMonoTime['pandaStates'] * 1e-9,
+        valid=self.sm.all_checks(['pandaStates'])):
+      self.events.add(EventName.pandaCanFault)
+    if self.vehicle_fault_monitor.update_scc(
+        CS.stockSccFault, CS.radarInput.receiveMonoTime * 1e-9, valid=CS.canValid and not CS.canTimeout):
+      self.events.add(EventName.stockSccFault)
 
     for i, pandaState in enumerate(self.sm['pandaStates']):
       # All pandas must match the list of safetyConfigs, and if outside this list, must be silent or noOutput
@@ -724,12 +735,25 @@ class SelfdriveD:
     self.AM.process_alerts(self.sm.frame, clear_event_types)
 
   def update_atc_events(self):
+    # Announce an actual ATC lane start once, including preparation-distance
+    # requests and subsequent lanes. A navigation phase change is not a start.
+    if not self.sm.alive['modelV2'] or not self.sm.valid['modelV2']:
+      self.atc_lane_change_state_last = None
+    elif self.sm.updated['modelV2']:
+      meta = self.sm['modelV2'].meta
+      if (meta.laneChangeState == LaneChangeState.laneChangeStarting and
+          self.atc_lane_change_state_last in (LaneChangeState.off, LaneChangeState.preLaneChange) and
+          self.sm.alive['carrotMan'] and self.sm.valid['carrotMan']):
+        direction = {LaneChangeDirection.left: 'left', LaneChangeDirection.right: 'right'}.get(meta.laneChangeDirection)
+        atc_type = self.sm['carrotMan'].atcType.removesuffix(' prepare')
+        if direction is not None and atc_type in (f'fork {direction}', f'atc {direction}', f'turn {direction}'):
+          self.events.add(EventName.audioLaneChange)
+      self.atc_lane_change_state_last = meta.laneChangeState
     if self.sm.alive['carrotMan']:
       atc_type = self.sm['carrotMan'].atcType
       if atc_type != self.atc_type_last:
         if "prepare" not in atc_type and "prepare" in self.atc_type_last: # fork left/right prepare -> fork left/right
-          if "fork" in atc_type:
-            self.events.add(EventName.audioLaneChange)
+          pass
         elif "prepare" in atc_type:
           pass
         elif "turn" in atc_type and "turn" not in self.atc_type_last:   # fork left/right -> turn left/right

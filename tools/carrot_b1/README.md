@@ -1,5 +1,8 @@
 # Carrot B1 BLE indicator controller
 
+[처음 만드는 분 · USB 펌웨어 설치, 사진 배선도, LED 색상표](START.ko.md)
+
+
 ESP32-S3 N16R8, Arduino-ESP32 3.3.5, one 500 kbit/s classic CAN bus.
 Build and upload from the repository root with Arduino CLI:
 
@@ -8,13 +11,13 @@ Build and upload from the repository root with Arduino CLI:
 
 ## Wiring
 
-S3 GPIO4 is TWAI TX, GPIO5 is TWAI RX. Power a TJA1050 from a regulated 5 V
-supply and connect logic ground. Use an SN74LVC1G17 at 3.3 V between module
-RX and GPIO5. Use an SN74LVC1G07 at 3.3 V between GPIO4 and module TX, with
-10 kΩ from GPIO4 to 3.3 V and 2.2 kΩ from its open-drain output to 5 V.
-Decouple each buffer with 100 nF. Connect H and L to the matching bus wires.
-Only terminate a bus at its two ends. GPIO38 and GPIO48 are both reserved for
-the two common onboard RGB LED variants.
+Use a 3.3 V SN65HVD230 CAN module. Connect S3 3V3 to module 3.3V,
+G to GND, GPIO4 to TX and GPIO5 to RX directly. Connect CANH and CANL
+to the corresponding vehicle bus wires. Disable module termination when
+tapping an already terminated bus. GPIO38 and GPIO48 are reserved for
+the onboard RGB LED variants.
+
+[한국어 조립 안내 및 배선도](WIRING.ko.md)
 
 ## Enroll a board
 
@@ -47,6 +50,19 @@ vehicle. On cars without the existing Ioniq 5 PE continuous hold implementation,
 a sustained request can renew the measured OEM one-touch after the last
 confirmed flash has been dark for 1.2 seconds. Cancelling the hold stops renewal.
 An already accepted OEM one-touch can finish its normal flashes.
+
+Release 5 tracks the confirmed tap's continuous same-side 0x413 lever report
+through dark flash intervals. The first report must arrive during the tap
+window. A neutral report after that window closes this allowance, and a new
+lever report then cancels ownership. Raw 0x3C1 changes, opposite lamps, stale
+CAN and expired leases still cancel immediately. The comma records one bounded
+`b1TapDiagnostic` read per failed request before sending STOP.
+
+Recorded-input validation on November 13–14 covers 62 captured taps and 1,820
+feedback frames. Release 4's feedback predicate rejects each sequence, while
+release 5 accepts their own-tap feedback. This replay assumes confirmed tap
+delivery and tests the feedback predicate. Physical hold duration after updating
+the board still requires vehicle verification.
 
 Amber indicates power with no matching CAN. Purple means BLE connected but
 CAN unmatched. Blue breathing means CAN present, waiting for an operating
