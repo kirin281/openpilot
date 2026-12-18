@@ -1,4 +1,4 @@
-﻿from dataclasses import dataclass, field
+from dataclasses import dataclass, field
 from enum import IntFlag
 from opendbc.car import Bus, DbcDict, PlatformConfig, Platforms, CarSpecs
 from opendbc.car.structs import CarParams
@@ -8,14 +8,21 @@ from opendbc.car.fw_query_definitions import FwQueryConfig, Request, StdQueries
 Ecu = CarParams.Ecu
 
 class CarControllerParams:
-  STEER_MAX = 300
+  STEER_MAX = 400
   STEER_DELTA_UP = 7
   STEER_DELTA_DOWN = 10
+  
+  CURVE_ANGLE_THRESHOLD = 15.0 # |转向角| 超过视为弯道（进弯阈值）
+  CURVE_EXIT_ANGLE = 8.0       # |转向角| 低于此值才切回直线模式（出弯滞回，保回正斜率）
+  CURVE_TORQUE_CAP = 360       # 弯道中 op 输出上限（2026-10-07 常驻化：所有转角都限幅，
+  
+  STEER_DELTA_UP_STRAIGHT = 4
+  STEER_DELTA_DOWN_STRAIGHT = 6
 
   STEER_DRIVER_ALLOWANCE = 68
   STEER_DRIVER_MULTIPLIER = 3
   STEER_DRIVER_FACTOR = 1
-  STEER_ERROR_MAX = 50
+  STEER_ERROR_MAX = 80
 
   STEER_STEP = 2  #100/2=50hz
   STEER_SOFTSTART_STEP = 6 # 20ms(50Hz) * 300 / 6 = 1000ms. This means the clip ceiling will be increased to 300 in 1000ms
