@@ -107,8 +107,29 @@ class CarController(CarControllerBase):
             self.steer_softstart_limit = self.steer_softstart_limit + CarControllerParams.STEER_SOFTSTART_STEP
             new_steer = np.clip(new_steer, -self.steer_softstart_limit, self.steer_softstart_limit)
 
-          apply_torque = apply_driver_steer_torque_limits(new_steer, self.apply_torque_last,
+          new_steer = int(np.clip(new_steer, -CarControllerParams.CURVE_TORQUE_CAP, CarControllerParams.CURVE_TORQUE_CAP))
+          
+          if abs(CS.out.steeringAngleDeg) > CarControllerParams.CURVE_ANGLE_THRESHOLD:
+            self.in_curve = True
+          elif abs(CS.out.steeringAngleDeg) < CarControllerParams.CURVE_EXIT_ANGLE:
+            self.in_curve = False
+          
+          if self.in_curve:
+            apply_torque = apply_driver_steer_torque_limits(new_steer, self.apply_torque_last,
                                                           CS.out.steeringTorque, CarControllerParams)
+          else:
+            # 直线：收紧输出斜率（±4/-6 每帧）削平 0.8-1.3Hz 输出振荡（防 EPS err=3）
+            step_up = CarControllerParams.STEER_DELTA_UP_STRAIGHT
+            step_down = CarControllerParams.STEER_DELTA_DOWN_STRAIGHT
+            last = self.apply_torque_last
+            if last >= 0:
+              new_steer = int(np.clip(new_steer, max(last - step_down, -CarControllerParams.STEER_MAX),
+                                      last + step_up))
+            else:
+              new_steer = int(np.clip(new_steer, last - step_up,
+                                      min(last + step_down, CarControllerParams.STEER_MAX)))
+            apply_torque = apply_driver_steer_torque_limits(new_steer, self.apply_torque_last,
+                                                            CS.out.steeringTorque, CarControllerParams)
         else:
           if CS.lkas_prepared:
             self.lkas_active = 1.0
