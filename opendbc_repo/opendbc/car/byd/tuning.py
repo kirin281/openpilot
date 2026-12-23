@@ -44,4 +44,15 @@ class Tuning:
   DISABLE_EPS_TEMPORARY_FAULT = False
   DISABLE_EPS_PERMANENT_FAULT = False
 
+  # EPS 状态判读去抖。原车 0x318 在握手/交接过程中会短暂出现非健康值（实测 0x08/0x6b 是过渡态），
+  # 瞬时判断会把过渡态当成故障。厂商实现同样是去抖：只在连续多帧处于异常时才认定
+  # (vendor: eps_state in (3,5,6,7,10) 连续 > EPS_STATE_WARNING_CNT 帧)。
+  # 这里按 50Hz 的 0x318 计算：0.1s ≈ 5 帧。
+  EPS_WARNING_DEBOUNCE_FRAMES = 5      # SteerWarning 连续帧数
+  EPS_FAULT_DEBOUNCE_FRAMES = 5        # TorqueFailed 连续帧数
+  # SteerErrorCode（0x318 的 3bit 故障码）比 SteerWarning 早 ~0.02s 出现，而且 err=3 时
+  # SteerWarning 可能一直是 0（route 186 seg8 实证）。2 帧 ≈ 40ms：够滤掉握手瞬时态，
+  # 又能在 EPS 锁存前（实测窗口 ~0.9s）及时撤力。
+  EPS_STEER_ERR_DEBOUNCE_FRAMES = 2
+
   DISABLE_PARKBRAKE = False
