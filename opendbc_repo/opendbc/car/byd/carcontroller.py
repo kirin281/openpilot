@@ -57,23 +57,28 @@ class CarController(CarControllerBase):
       apply_torque = 0
 
       if CC.latActive:
-        # HANDSOFF protection: if hands off (low driver torque) and wheel keeps turning,
-        # periodically drop + re-grab control to prevent stock EPS timed-out exit.
-        now_s = time.time()
-        is_handsoff = abs(CS.out.steeringTorque) < 10.0
-        wheel_moving = abs(CS.out.steeringAngleDeg) > Tuning.HANDSOFF_ANGLE[0]
-        if self.lkas_active and is_handsoff and wheel_moving:
-            self.handsoff_angle_cnt += 1
-            # Sustained hands-off for HANDSOFF_PERIOD[0]s -> periodic re-grab via lat_safeoff
-            if self.handsoff_angle_cnt >= Tuning.HANDSOFF_PERIOD[0] * CarControllerParams.STEER_STEP * 10:
-                if now_s - self.handsoff_last_exit > Tuning.HANDSOFF_PERIOD[0]:
-                    self.lat_safeoff = 1
-                    self.handsoff_last_exit = now_s
-                    self.handsoff_angle_cnt = 0
-        else:
-            self.handsoff_angle_cnt = 0
-
-        if self.lkas_active:
+        # EPS 故障应急撤离（route 18a vs 18b 对照实证）：
+        #   18b t=500.76s EPS 自发 P=1+err=3 时 op Act=0/Out=0 → 未升级，err 自行恢复
+        #   18a t=241.42s EPS P=1+err=3 时 op Act=1/Out=-18→+40 → 500ms 后锁存 err=4
+        # 唯一区别就是 op 有没有在输出扭矩。所以一旦 EPS 报任何故障码（Temporary 由
+        # SteerErrorCode/SteerWarning 去抖置位，Permanent 由 TorqueFailed 置位），
+        # 必须**当帧**就发出 Act=0 + ReqPrepare=0 + 扭矩 0，不做斜坡、不重试申请。
+        # 斜坡（STEER_DELTA_DOWN=10）从 260 撤到 0 要 26 帧=520ms，已经超过 err=4 的窗口。
+        # 实测 18b 里 op 完全未参与时 err=3 从不升级，说明"零输出"就是安全态。
+        # ⚠ CS 是接口内部的 CarState（byd/carstate.py:26），字段名是 eps_steer_error /
+        # eps_warning / eps_torque_failed；steerFaultTemporary/Permanent 是返给 upper 的
+        # ret.* 字段，CS 上没有 → 2026-11-08 写成 CS.steerFaultTemporary 导致
+        # AttributeError → card 崩溃（route 194/195 实测）。
+        if CS.eps_steer_error or CS.eps_warning or CS.eps_torque_failed:
+          self.lkas_active = 0
+          self.lkas_req_prepare = 0   # 完全退出：不申请，避免被 EPS 当成"还在争"
+          self.steer_softstart_limit = 0
+          self.steerRateLimActive = False
+          self.steerRateLim = 1.0
+          self.lat_safeoff = 0
+          self.apply_torque_last = 0
+          apply_torque = 0
+        elif self.lkas_active:
           steer_desire = CC.actuators.torque
 
           if CarControllerParams.USE_STEERING_SPEED_LIMITER:
