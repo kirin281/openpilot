@@ -87,7 +87,7 @@ static void byd_rx_hook(const CANPacket_t *to_push) {
 static bool byd_tx_hook(const CANPacket_t *to_send) {
   // 转向限制配置
   const TorqueSteeringLimits BYD_HANDM_STEERING_LIMITS = {
-    .max_steer = 300,                     // 最大转向值
+    .max_steer = 450,                     // 最大转向值
     .max_rate_up = 18,                    // 最大上升率
     .max_rate_down = 18,                  // 最大下降率
     .max_rt_delta = 243,                  // 最大实时变化 = 18 * 250/20 = 225 + 18 =

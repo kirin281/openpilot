@@ -9,12 +9,12 @@ Ecu = CarParams.Ecu
 
 class CarControllerParams:
   STEER_MAX = 400
-  STEER_DELTA_UP = 7
-  STEER_DELTA_DOWN = 10
+  STEER_DELTA_UP = 18
+  STEER_DELTA_DOWN = 18
   
   CURVE_ANGLE_THRESHOLD = 15.0 # |转向角| 超过视为弯道（进弯阈值）
   CURVE_EXIT_ANGLE = 8.0       # |转向角| 低于此值才切回直线模式（出弯滞回，保回正斜率）
-  CURVE_TORQUE_CAP = 360       # 弯道中 op 输出上限（2026-10-07 常驻化：所有转角都限幅，
+  CURVE_TORQUE_CAP = 280       # 弯道中 op 输出上限（2026-10-07 常驻化：所有转角都限幅，
   
   STEER_DELTA_UP_STRAIGHT = 4
   STEER_DELTA_DOWN_STRAIGHT = 6
