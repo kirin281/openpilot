@@ -57,28 +57,29 @@ class CarController(CarControllerBase):
       apply_torque = 0
 
       if CC.latActive:
-        # EPS 故障应急撤离（route 18a vs 18b 对照实证）：
-        #   18b t=500.76s EPS 自发 P=1+err=3 时 op Act=0/Out=0 → 未升级，err 自行恢复
-        #   18a t=241.42s EPS P=1+err=3 时 op Act=1/Out=-18→+40 → 500ms 后锁存 err=4
-        # 唯一区别就是 op 有没有在输出扭矩。所以一旦 EPS 报任何故障码（Temporary 由
-        # SteerErrorCode/SteerWarning 去抖置位，Permanent 由 TorqueFailed 置位），
-        # 必须**当帧**就发出 Act=0 + ReqPrepare=0 + 扭矩 0，不做斜坡、不重试申请。
-        # 斜坡（STEER_DELTA_DOWN=10）从 260 撤到 0 要 26 帧=520ms，已经超过 err=4 的窗口。
-        # 实测 18b 里 op 完全未参与时 err=3 从不升级，说明"零输出"就是安全态。
-        # ⚠ CS 是接口内部的 CarState（byd/carstate.py:26），字段名是 eps_steer_error /
-        # eps_warning / eps_torque_failed；steerFaultTemporary/Permanent 是返给 upper 的
-        # ret.* 字段，CS 上没有 → 2026-11-08 写成 CS.steerFaultTemporary 导致
-        # AttributeError → card 崩溃（route 194/195 实测）。
-        if CS.eps_steer_error or CS.eps_warning or CS.eps_torque_failed:
-          self.lkas_active = 0
-          self.lkas_req_prepare = 0   # 完全退出：不申请，避免被 EPS 当成"还在争"
-          self.steer_softstart_limit = 0
-          self.steerRateLimActive = False
-          self.steerRateLim = 1.0
-          self.lat_safeoff = 0
-          self.apply_torque_last = 0
-          apply_torque = 0
-        elif self.lkas_active:
+        # 起步恢复：重置启停计时器
+        self.lat_inactive_frames = 0
+        # HANDSOFF 拟人闪断 (2026-09-04 08:48 用户定: 改回 REF need_steer 判据, 撤销 CP11 偏摆判据回归):
+        #   - 弯道/有真实转向需求(OP 期望扭矩大): 方向机在正常工作有持续力矩, 不会因离手报错 -> 不闪断
+        #   - 直线/无转向需求(OP 期望扭矩≈0, 仅直行稳住): 离手久了车机15秒安全会退出 -> 按时间周期闪断重置
+        # 判据 = CC.actuators.torque (OP 是否有真实转向需求), 不用方向盘偏摆角 (>4° 偏摆闪断是错的/不安全,
+        #         直线<4°不闪断→车机15秒退出ACC/弯道修正频繁闪断→扰动ACC状态, 影响纵向/灯闪, 已确认改回)。
+        # 触发前提: ACC有效(lkas_active)+行驶有速度(vEgo>0.5m/s)+离手+直线无转向需求。
+        now_s = time.time()
+        is_handsoff = abs(CS.out.steeringTorque) < 10.0        # 驾驶员离手(没施加力矩)
+        need_steer  = abs(CC.actuators.torque) > 0.06          # OP 有真实转向需求(弯道/纠偏)->不闪断
+        if self.lkas_active and is_handsoff and not need_steer and CS.out.vEgo > 0.5:
+            self.handsoff_angle_cnt += 1
+            # 持续(行驶+离手+直线无转向)够 HANDSOFF_PERIOD[0] -> 周期性闪断(lat_safeoff 归零重启ACC), 规避车机15秒离手退出ACC
+            if self.handsoff_angle_cnt >= Tuning.HANDSOFF_PERIOD[0] * CarControllerParams.STEER_STEP * 10:
+                if now_s - self.handsoff_last_exit > Tuning.HANDSOFF_PERIOD[0]:
+                    self.lat_safeoff = 1
+                    self.handsoff_last_exit = now_s
+                    self.handsoff_angle_cnt = 0
+        else:
+            self.handsoff_angle_cnt = 0
+
+        if self.lkas_active:
           steer_desire = CC.actuators.torque
 
           if CarControllerParams.USE_STEERING_SPEED_LIMITER:
@@ -112,6 +113,21 @@ class CarController(CarControllerBase):
             self.steer_softstart_limit = self.steer_softstart_limit + CarControllerParams.STEER_SOFTSTART_STEP
             new_steer = np.clip(new_steer, -self.steer_softstart_limit, self.steer_softstart_limit)
 
+          # V9横向100%学习: 防止OP/LKAS与驾驶员反向抢盘触发EPS TorqueFailed(报 lkas / steerUnavailable)。
+          # 现象:过匝道时OP仍在输出横向扭矩,驾驶员强行打方向,两股相反扭矩持续对拉,
+          #       EPS被顶到TorqueFailed永久故障(需重启车辆才能恢复)。
+          #       OP与驾驶员对抗时, 驾驶员扭矩与命令扭矩方向相反且|驾驶员扭矩|超过允许量时,
+          #       视为驾驶员强制接管, 立即将命令归零, 交由apply_driver_steer_torque_limits按速率
+          #       限制平滑回零(STEER_DELTA_DOWN), EPS不再被反向顶。同向(驾驶员帮着打)时不干预。
+          driver_torque = CS.out.steeringTorque
+          if (new_steer != 0 and driver_torque != 0 and
+              (new_steer > 0) != (driver_torque > 0) and
+              abs(driver_torque) > CarControllerParams.STEER_DRIVER_ALLOWANCE):
+            new_steer = 0
+
+          # (2026-09-02 16:4x 用户定: 去除 V9 LOW_SPEED 停车扭矩限幅 -
+          #  与 HANDSOFF 闪断冲突: 低速挪车方向盘>4° 且离手时会触发HANDSOFF频繁闪断, 该限幅多余+干扰)
+          
           new_steer = int(np.clip(new_steer, -CarControllerParams.CURVE_TORQUE_CAP, CarControllerParams.CURVE_TORQUE_CAP))
           
           if abs(CS.out.steeringAngleDeg) > CarControllerParams.CURVE_ANGLE_THRESHOLD:
