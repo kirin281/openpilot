@@ -10,7 +10,8 @@ from openpilot.selfdrive.carrot.cruise_gap import cruise_gap_levels, next_gap_pe
 from openpilot.selfdrive.carrot.bluetooth.model import BLUETOOTH_CANCEL, CommandReader, REMOTE_BUTTONS
 from openpilot.selfdrive.carrot.assistant_speed import AssistantSpeed
 from openpilot.selfdrive.car.toyota_pcm_speed import ToyotaPcmSetSpeedSync
-from openpilot.selfdrive.car.parallax_auto import ParallaxAuto
+from openpilot.selfdrive.car.parallax_auto import ParallaxAuto, trial_enabled
+from openpilot.selfdrive.car.parallax_trial import ParallaxAuto as TrialAuto
 
 from opendbc.car import structs
 GearShifter = structs.CarState.GearShifter
@@ -171,6 +172,7 @@ class VCruiseCarrot:
   def __init__(self, CP):
     self.CP = CP
     self.bluetooth_commands = CommandReader('cruise')
+    self.tesla_sync = self.tesla_action = None
     self.assistant_speed = AssistantSpeed()
     self.assistant_speed_valid = False
     self.runtime_timing = {}
@@ -201,7 +203,8 @@ class VCruiseCarrot:
     self.lead_entry = LeadEntryPreview() if preview_vehicle(CP) and not CP.pcmCruise else None
     self._cruise_button_mode = 2
     self._carrot_cruise_mode = 0
-    self.parallax_auto = ParallaxAuto()
+    self._trial = trial_enabled()
+    self.parallax_auto = TrialAuto() if getattr(self, "_trial", False) else ParallaxAuto()
     self._cancel_button_mode = 0
     self._lfa_button_mode = 0
     self.parallax_curves = False
@@ -310,14 +313,17 @@ class VCruiseCarrot:
       self._paddle_mode = self.params.get_int("PaddleMode")
       self._cruise_button_mode = self.params.get_int("CruiseButtonMode")
       mode = self.params.get_int("CarrotCruiseMode")
-      if mode != self._carrot_cruise_mode and 3 in (mode, self._carrot_cruise_mode):
-        self.parallax_auto = ParallaxAuto()
+      steering = self.params.get_int("CarrotCruiseSteeringMode") if mode == 3 and getattr(self, "_trial", False) else 0
+      # Changing permissions must not add steering to an already armed session.
+      if ((mode != self._carrot_cruise_mode and 3 in (mode, self._carrot_cruise_mode))
+          or steering != getattr(self.parallax_auto, "steering_mode", 0)):
+        self.parallax_auto = TrialAuto(steering) if getattr(self, "_trial", False) else ParallaxAuto()
         self.carrot_cruise_active = False
       self._carrot_cruise_mode = mode
       self._cancel_button_mode = self.params.get_int("CancelButtonMode")
       self._lfa_button_mode = self.params.get_int("LfaButtonMode")
       if mode == 3 and self._lfa_button_mode != 2 and not self.parallax_auto.paused:
-        self.parallax_auto = ParallaxAuto()
+        self.parallax_auto = TrialAuto(steering) if getattr(self, "_trial", False) else ParallaxAuto()
       self.parallax_curves = mode == 3 and self.params.get_int("TurnSpeedControlMode") in (1, 2)
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
       self.autoRoadSpeedLimitOffset = self.params.get_int("AutoRoadSpeedLimitOffset")
@@ -446,7 +452,7 @@ class VCruiseCarrot:
         self.v_cruise_kph = np.clip(v_cruise_kph, self._cruise_speed_min, self._cruise_speed_max)
         self.v_cruise_cluster_kph = self.v_cruise_kph
       else:
-        if self.speed_from_pcm == 1 or (self.speed_from_pcm == 3 and self.CP.brand == "toyota"):
+        if getattr(self, "tesla_sync", None) is not None or self.speed_from_pcm == 1 or (self.speed_from_pcm == 3 and self.CP.brand == "toyota"):
           # Toyota reports RES/SET through the PCM set speed, not buttonEvents.
           # Its dedicated mode must not retain an unrelated Carrot set speed.
           self.v_cruise_kph = CS.cruiseState.speed * CV.MS_TO_KPH
@@ -649,6 +655,7 @@ class VCruiseCarrot:
       allowed = (self.assistant_speed_valid and CS.canValid and CC.enabled and getattr(CC, 'longActive', False) and
                  self.CP.openpilotLongitudinalControl and CS.cruiseState.available and CS.gearShifter == GearShifter.drive and
                  not (CS.brakePressed or CS.gasPressed or CS.buttonEvents or remote or self.button_cnt or self._hold_interlock_active) and
+                 getattr(self, "tesla_sync", None) is None and
                  self._soft_hold_active == 0 and minimum <= v_cruise_kph <= self._cruise_speed_max and
                  not (self.CP.pcmCruise and (self.speed_from_pcm == 1 or (self.speed_from_pcm == 3 and self.CP.brand == 'toyota'))) and
                  self.carrot_cmd_index_last == self.carrot_cmd_index)
@@ -666,6 +673,16 @@ class VCruiseCarrot:
     bluetooth_end, bluetooth_cpu_end = time.monotonic_ns(), time.thread_time_ns()
     if getattr(self.bluetooth_commands, 'is_repeat', False) and not CC.enabled:
       remote = None  # Holding a remote must never re-engage after disengagement.
+    if getattr(self, "tesla_action", None):
+      remote = remote or self.tesla_action
+      self.tesla_action = None
+    if getattr(self, "tesla_sync", None) is not None and remote in ("accelCruise", "decelCruise", "accelCruiseLong", "decelCruiseLong"):
+      if CC.enabled and CC.longActive and self.assistant_speed_valid and CS.cruiseState.enabled:
+        self.tesla_sync.submit(remote, time.clock_gettime_ns(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)),
+                               self.is_metric, max(30, self._cruise_speed_min), self._cruise_speed_max)
+      else:
+        self.tesla_sync.report("longitudinal inactive/invalid", time.clock_gettime_ns(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)))
+      remote = None
     voice_speed = self._read_assistant_speed(CS, CC, v_cruise_kph, remote)
     assistant_end, assistant_cpu_end = time.monotonic_ns(), time.thread_time_ns()
     self.command_timing = {
@@ -681,6 +698,9 @@ class VCruiseCarrot:
         self.assistant_speed.publish('unverified', 'gap_write_failed')
     if voice_speed and voice_speed['action'] == 'speed_up':
       remote = 'accelCruise'  # Same RES/+ handling, without driver-attention input.
+    if (self._carrot_cruise_mode == 3 and self._lfa_button_mode == 2 and isinstance(self.parallax_auto, TrialAuto) and
+        any(b.type == ButtonType.lfaButton and b.pressed for b in CS.buttonEvents)):
+      self.parallax_auto.lfa_down(time.monotonic())
     button_kph, button_type, long_pressed = self._prepare_buttons(CS, v_cruise_kph, remote)
     remote_enable = remote in ('accelCruise', 'decelCruise', 'accelCruiseLong', 'decelCruiseLong') and not CC.enabled
     # SET during soft hold retains its existing cancel behavior.
@@ -763,7 +783,9 @@ class VCruiseCarrot:
           pass
         elif not CC.enabled:
           v_cruise_kph = max(self.v_ego_kph_set, self._cruise_speed_min)
-        elif keep_carrot or self._carrot_cruise_mode == 3:
+        elif self._carrot_cruise_mode == 3 and isinstance(self.parallax_auto, TrialAuto) and not self.parallax_auto.paused:
+          v_cruise_kph = max(self._cruise_speed_min, v_cruise_kph - 10.)
+        elif keep_carrot or (self._carrot_cruise_mode == 3 and not isinstance(self.parallax_auto, TrialAuto)):
           v_cruise_kph = button_kph
         elif self.v_ego_kph_set > v_cruise_kph + 2 and self._cruise_button_mode in [2, 3]:
           v_cruise_kph = max(self.v_ego_kph_set, self._cruise_speed_min)
@@ -804,7 +826,10 @@ class VCruiseCarrot:
         elif self._lfa_button_mode == 2:
           # Let the driver deselect Parallax even while the model is unavailable.
           if self._carrot_cruise_mode == 3:
-            self.parallax_auto.toggle_pause()
+            if isinstance(self.parallax_auto, TrialAuto):
+              self.parallax_auto.tap(time.monotonic())
+            else:
+              self.parallax_auto.toggle_pause()
           elif self._carrot_cruise_mode in (1, 2):
             self.carrot_cruise_active = not self.carrot_cruise_active
           else:
@@ -833,6 +858,8 @@ class VCruiseCarrot:
       elif button_type == ButtonType.gapAdjustCruise:
         self.params.put_int_nonblocking("MyDrivingMode", self.params.get_int("MyDrivingMode") % 4 + 1) # 1,2,3,4 (1:eco, 2:safe, 3:normal, 4:high speed)
       elif button_type == ButtonType.lfaButton:
+        if self._carrot_cruise_mode == 3 and self._lfa_button_mode == 2 and isinstance(self.parallax_auto, TrialAuto):
+          self.parallax_auto.cancel_tap()
         useLaneLineSpeed = max(1, self.useLaneLineSpeed)
         self.useLaneLineSpeedApply = useLaneLineSpeed if self.useLaneLineSpeedApply == 0 else 0
 

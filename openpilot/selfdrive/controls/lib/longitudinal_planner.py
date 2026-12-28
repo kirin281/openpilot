@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 import time
+from openpilot.selfdrive.controls.lib.lead_margin import LeadMargin
 import numpy as np
 
 from openpilot.cereal import log
 import openpilot.cereal.messaging as messaging
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
+from opendbc.car.tesla.dash_speed import DashSpeed
+from opendbc.car.tesla.values import TeslaFlags
 from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
@@ -56,6 +59,8 @@ def get_coast_accel(pitch):
 class LongitudinalPlanner:
   def __init__(self, CP, init_v=0.0, init_a=0.0, dt=DT_MDL):
     self.CP = CP
+    self.tesla_dash = (DashSpeed(str(CP.carFingerprint)) if getattr(CP, "brand", "") == "tesla"
+                       and CP.openpilotLongitudinalControl and CP.flags & TeslaFlags.DASH_SPEED else None)
     self.mpc = LongitudinalMpc(dt=dt)
     self.fcw = False
     # VW MEB(ID.4/ID.5)에서만 True. 가속 오버라이드 중 출발 FCW 오탐을 끄기 위한 게이트.
@@ -74,6 +79,7 @@ class LongitudinalPlanner:
     self._signal_prepare_accel = PrepareAccel()
     self._signal_prepare_time = None
     self._signal_prepare_previous = None
+    self.lead_margin = LeadMargin()
     self.lead_preview = 0.0
     self.lead_preview_action_time = 0.0
     self.lead_preview_accel = 0.0
@@ -194,6 +200,13 @@ class LongitudinalPlanner:
       v_cruise *= vCluRatio
 
     v_cruise_initialized = sm['carState'].vCruise != V_CRUISE_UNSET
+    if getattr(self, "tesla_dash", None) is not None:
+      cs = sm['carState']
+      if sm.updated['carState'] and sm.valid['carState'] and cs.canValid and not cs.vehicleSensorsInvalid:
+        self.tesla_dash.observe(cs.vEgo, cs.vEgoCluster, cs.aEgo, standstill=cs.standstill)
+        self.tesla_dash.maybe_save(time.monotonic())
+      if v_cruise_initialized and self.v_cruise_kph == v_cruise_kph and vCluRatio in (0, 1):
+        v_cruise = self.tesla_dash.planner_target(v_cruise)
 
     long_control_off = sm['controlsState'].longControlState == LongCtrlState.off
     force_slow_decel = sm['controlsState'].forceDecel
@@ -417,6 +430,18 @@ class LongitudinalPlanner:
       output_a_target_preview,
       carrot.myDrivingMode,
     ) if preview_enabled else output_a_target_base
+    # Only bias the already-braking lead0 feedforward within the current MPC
+    # acceleration limits. Keep the MPC trajectory, stop state and FCW untouched.
+    margin_enabled = (
+      not rolling_relief and preview_enabled and self.CP.openpilotLongitudinalControl and self.mpc.source == 'lead0'
+      and self.mpc.solution_status == 0 and not self.fcw and not output_should_stop_mpc
+      and self.reset_decel_timer == 0 and not force_slow_decel and not carrot.lane_change_active
+      and not getattr(self, 'tesla_traffic_blended', False)
+    )
+    output_a_target_mpc = self.lead_margin.apply(
+      sm, time.monotonic(), output_a_target_mpc, self.mpc.desired_distance,
+      margin_enabled, accel_limits_turns[0],
+    )
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
     output_v_target_now_e2e = sm['modelV2'].action.desiredVelocity
@@ -590,6 +615,7 @@ class LongitudinalPlanner:
     longitudinalPlan.trafficState = carrot.trafficState.value
     longitudinalPlan.signalDetectionSuspended = carrot.signal_detection_suspended
     longitudinalPlan.signalObservationColor = carrot.signal_observation_color
+    longitudinalPlan.signalFollowGreen = getattr(carrot, "signal_follow_green", False)
     longitudinalPlan.signalAssistAction = (1 if carrot.start_decision and carrot.start_decision.hold else
                                           2 if carrot.prepare_control_active or self._model_course_active else
                                           3 if carrot.signal_green_active else 0)

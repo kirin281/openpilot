@@ -610,7 +610,7 @@ def main(demo=False):
                           DH.lane_change_state != log.LaneChangeState.off, now, enabled=lane_switch.update(now))
         if action.parallaxMode:
           scene = model_output.pop('_parallax_scene', None)
-          modelv2_send.modelV2.parallaxHead = 'V4.2.14'
+          modelv2_send.modelV2.parallaxHead = 'V4.2.25'
           if scene is not None:
             from openpilot.selfdrive.modeld.parallax.scene import publish_scene
             publish_scene(modelv2_send.modelV2, scene)
@@ -700,6 +700,9 @@ def main(demo=False):
       modelv2_send.modelV2.meta.modelTurnSpeed = 200.0
       modelv2_send.modelV2.meta.laneChangeAvailableLeft = DH.lane_change_available_left
       modelv2_send.modelV2.meta.laneChangeAvailableRight = DH.lane_change_available_right
+      radar_fresh = sm.alive['radarState'] and sm.valid['radarState'] and 0 <= time.monotonic() - sm.recv_time['radarState'] < .35
+      modelv2_send.modelV2.meta.cornerBlockedLeft = radar_fresh and DH.left.corner_blocked
+      modelv2_send.modelV2.meta.cornerBlockedRight = radar_fresh and DH.right.corner_blocked
       mt3 = time.perf_counter()
       drivingdata_send.drivingModelData.modelExecutionTime = mt3 - mt1
 

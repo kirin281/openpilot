@@ -384,3 +384,45 @@ def test_live_hud_exposes_conditional_vehicle_curve_ramp_and_junction(
   assert decorated.vehicle_navi_curve_speed_kph == exp_speed
   assert decorated.vehicle_navi_curve_is_ramp == exp_ramp
   assert decorated.vehicle_navi_junction_badge == exp_badge
+
+
+def test_carrot_plus_requires_live_lateral_acceptance():
+  from types import SimpleNamespace
+  from openpilot.selfdrive.carrot.cruise_display import carrot_cruise_label, SECTION
+
+  class Stream(dict):
+    pass
+
+  assert carrot_cruise_label(SimpleNamespace()) == "Carrot"
+  sm = Stream(carState=SimpleNamespace(parallaxAutoState=SECTION),
+              carControl=SimpleNamespace(latActive=True, actuators=SimpleNamespace(parallaxActive=True)),
+              controlsState=SimpleNamespace(parallaxSteeringActive=True))
+  sm.valid, sm.alive = dict.fromkeys(sm, True), dict.fromkeys(sm, True)
+  assert carrot_cruise_label(sm) == "Carrot+"
+  sm.alive["controlsState"] = False
+  assert carrot_cruise_label(sm) == "Carrot"
+
+
+def test_corner_warning_requires_fresh_drive_inputs_and_supports_old_messages():
+  class SM(dict):
+    pass
+
+  source = object.__new__(OpenpilotLiveSource)
+  sm = source.sm = SM(carState=SimpleNamespace(gearShifter="drive"), modelV2=SimpleNamespace(meta=SimpleNamespace()),
+                      radarState=SimpleNamespace())
+  sm.alive = dict.fromkeys(sm, True)
+  sm.valid = dict.fromkeys(sm, True)
+  sm.recv_time = dict.fromkeys(sm, 10.0)
+  sm.logMonoTime = dict.fromkeys(sm, 10_000_000_000)
+  assert source._corner_blocked(10.1) == (False, False)
+  sm["modelV2"].meta.cornerBlockedRight = True
+  assert source._corner_blocked(10.1) == (False, True)
+  for service in sm:
+    for field, stale in ((sm.valid, False), (sm.alive, False), (sm.recv_time, 9.0), (sm.logMonoTime, 9_000_000_000)):
+      old = field[service]
+      field[service] = stale
+      assert source._corner_blocked(10.1) == (False, False)
+      field[service] = old
+  for gear in ("park", "reverse", "neutral"):
+    sm["carState"].gearShifter = gear
+    assert source._corner_blocked(10.1) == (False, False)

@@ -22,6 +22,7 @@ from openpilot.selfdrive.controls.lib.desire_lib.constants import (
 )
 from openpilot.selfdrive.controls.lib.desire_lib.side_state import SideState
 from openpilot.selfdrive.controls.lib.desire_lib.atc_gap import target_front_clear
+from openpilot.selfdrive.controls.lib.desire_lib.exit_window import ExitWindow
 from openpilot.selfdrive.controls.lib.desire_lib.maneuver_classifier import classify_maneuver_type
 from openpilot.selfdrive.controls.lib.desire_lib.lever import LEVER_REQUEST_WAIT_S, LaneCrossing, LeverForcedTurn, LeverRequestWait, lever_maneuver
 
@@ -42,6 +43,7 @@ class DesireHelper:
   def __init__(self, tesla_auto_signals=False, boundary_indicator_supported=False, *, fingerprint='', native_voice_signal=False,
                kick_supported=False):
     self.params = Params()
+    self.tesla_wheel_supported = fingerprint in ("TESLA_MODEL_3", "TESLA_MODEL_Y")
     self.external_indicator_supported = boundary_indicator_supported
     self.boundary_indicator_supported = boundary_indicator_supported or kick_supported
     self.boundary_indicator_enabled = False
@@ -102,6 +104,12 @@ class DesireHelper:
     self.next_lane_change = False
     self.atc_dashed_count = 0
     self.atc_dashed_time = 0.0
+    self.exit_window = ExitWindow()
+    try:
+      from openpilot.common.big_model_catalog import lab_active
+      self.shadow_exit = lab_active()
+    except Exception:
+      self.shadow_exit = False
     self.atc_repeat_crossed = False
 
     # turn-signal lever presses (carState.*BlinkerStalkCount): an explicit request for the next lane change
@@ -534,6 +542,7 @@ class DesireHelper:
     prev_lane_change_state = self.lane_change_state
     lever_decided_turn = False
 
+    self.desireLog = ""
     # per-side compute (좌/우 모두)
     self._process_sides(carstate, modeldata, radarState)
     if trailer_maneuver_blocked:
@@ -561,6 +570,13 @@ class DesireHelper:
       driver_enabled = driver_changed = False  # one-touch request timed out: ignore the lamp until it goes dark
     remote = self.bluetooth_commands.read(allowed=(lateral_active and carstate.canValid and
       not below_lane_change_speed and not trailer_maneuver_blocked))
+    wheel_event = getattr(carstate, "teslaWheelLaneEvent", 0)
+    if wheel_event and self.tesla_wheel_supported and abs(wheel_event) > getattr(self, "last_wheel_event", 0):
+      self.last_wheel_event = abs(wheel_event)
+      age = time.clock_gettime_ns(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)) - abs(wheel_event)
+      if (not remote and lateral_active and carstate.canValid and not below_lane_change_speed and not trailer_maneuver_blocked
+          and not driver_enabled and not stalk_press and not lever and 0 <= age < 150_000_000):
+        remote = "laneRight" if wheel_event > 0 else "laneLeft"
     # Separate authenticated voice intent; never synthesize physical remote events,
     # steering torque or turn-signal acknowledgement. All normal FSM gates remain.
     assistant_direction = None
@@ -708,6 +724,27 @@ class DesireHelper:
     else:
       self.auto_lane_change_enable = False
       self.next_lane_change = False
+
+    # PC candidate only. Write its reason to the model log, never into the steering FSM.
+    if getattr(self, "shadow_exit", False) and not trailer_maneuver_blocked and self.atc_type in ("fork right prepare", "fork right"):
+      rs = self.right
+      front_ok = target_front_clear(radarState)
+      rear_ok = (getattr(carstate, 'tbtRearInputsAvailable', False) and not any((
+        getattr(carstate, 'tbtRightRearBlocked', True), getattr(carstate, 'rightBlindspot', True),
+        getattr(carstate, 'rightBlindspotOem', True), rs.bsd_hold_counter, rs.side_object_detected)))
+      reason = self.exit_window.observe(atc_now, getattr(carrotMan, 'xDistToTurn', 0) or 0, v_ego,
+        preparing=self.atc_type == 'fork right prepare', active=right_atc_lane_change,
+        valid=atc_valid and lateral_active and carstate.canValid and not trailer_maneuver_blocked
+              and line_stamp > 0 and 0 <= atc_now - line_stamp < .35,
+        driver=driver_enabled or carstate.steeringPressed, earlier=earlier_exit,
+        last_lane=self._is_last_lane(rs), opening=rs.edge_available and (rs.lane_available_trigger or rs.lane_appeared),
+        raw=rs.lane_line_info_raw, front=front_ok, rear=rear_ok, clear=atc_inputs_clear,
+        available=rs.lane_change_available and rs.lane_change_available_geom)
+      self.desireLog += (f" EX={reason} raw={rs.lane_line_info_raw} d={self.atc_dashed_count}"
+                         f" arm={int(self.exit_window.armed >= 0)} open={int(auto_lane_change_trigger)}"
+                         f" front={int(front_ok)} rear={int(rear_ok)} side={int(rs.side_object_detected)}")
+    else:
+      self.exit_window.reset()
 
     # The fork cue may already say "canceled" when modeld samples the
     # driver's countersteer. The live blinker side is then gone. Use the

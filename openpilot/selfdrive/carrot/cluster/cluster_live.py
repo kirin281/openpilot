@@ -40,7 +40,7 @@ OPENPILOT_ROOT = find_openpilot_root(Path(__file__).resolve().parent)
 if OPENPILOT_ROOT is not None:
     sys.path.insert(0, str(OPENPILOT_ROOT))
 
-from openpilot.selfdrive.carrot.cruise_display import carrot_cruise_color
+from openpilot.selfdrive.carrot.cruise_display import carrot_cruise_color, carrot_cruise_label
 from openpilot.selfdrive.carrot.deceleration_source import (
     deceleration_source_presentation,
     external_navigation_connected,
@@ -488,6 +488,7 @@ class OpenpilotLiveSource:
             state,
             onroad=onroad,
             alert=self._live_cluster_alert(state.alert, onroad),
+            corner_blocked=self._corner_blocked(now) if onroad else (False, False),
             egpu_active=getattr(self, "_egpu_active", False),
             external_compute_label=getattr(self, '_external_compute_label', ''),
             external_nav_active=external_nav_active,
@@ -503,6 +504,7 @@ class OpenpilotLiveSource:
             energy_gauge_label=energy_gauge_label,
             urea_gauge=urea_gauge,
             driving_mode=driving_mode,
+            carrot_cruise_label=carrot_cruise_label(getattr(self, "sm", None)),
             carrot_cruise_color=carrot_cruise_color(getattr(self, "sm", None)),
             cruise_override_kph=cruise_override_kph,
             cruise_override_label=cruise_override_label,
@@ -1257,6 +1259,17 @@ class OpenpilotLiveSource:
         except Exception:
             return default
         return value if value >= 0 else default
+
+    def _corner_blocked(self, now: float) -> tuple[bool, bool]:
+        if str(safe_get(self._service_data("carState"), "gearShifter", "")) != "drive":
+            return False, False
+        for name in ("carState", "radarState", "modelV2"):
+            received = self._service_receive_time(name)
+            if not (self._service_valid(name) and self._service_alive(name) and received is not None
+                    and 0 <= now - received < .35 and 0 <= now - self._service_time(name) < .35):
+                return False, False
+        meta = safe_get(self._service_data("modelV2"), "meta")
+        return bool(safe_get(meta, "cornerBlockedLeft", False)), bool(safe_get(meta, "cornerBlockedRight", False))
 
     def _service_data(self, service: str) -> Any | None:
         try:

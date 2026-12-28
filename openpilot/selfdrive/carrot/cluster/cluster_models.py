@@ -441,6 +441,7 @@ class ClusterUiState:
     brake_press_prob: float = 0.0
     disengage_risk: float = 0.0
     hard_brake_predicted: bool = False
+    corner_blocked: tuple[bool, bool] = (False, False)
     lane_change_available_left: bool | None = None
     lane_change_available_right: bool | None = None
     lane_change_prob: float = 0.0
@@ -485,6 +486,7 @@ class ClusterUiState:
     display_speed_kph: float | None = None
     traffic_state: int = 0
     driving_mode: int | None = None
+    carrot_cruise_label: str = "Carrot"
     carrot_cruise_color: tuple[int, int, int, int] | None = None
     git_status: GitBranchStatus | None = None
     actual_fps: float | None = None
