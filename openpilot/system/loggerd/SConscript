@@ -1,5 +1,6 @@
 Import('env', 'arch', 'messaging', 'common', 'visionipc', 'ffmpeg_libs')
 
+libs = [common, messaging, visionipc] + ffmpeg_libs + ['pthread', 'm', 'zstd']
 libs = [common, messaging, visionipc,
         *ffmpeg_libs,
         'pthread', 'z', 'm', 'zstd']
@@ -12,6 +13,7 @@ if arch != "larch64":
     libs += ['yuv']
   if arch == "Darwin":
     frameworks += ['VideoToolbox', 'CoreMedia', 'CoreFoundation', 'CoreVideo']
+
 
 if arch == "Darwin":
   # exclude v4l
